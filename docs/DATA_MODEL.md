@@ -122,7 +122,7 @@ authentication identity; this is the business profile).
 ## 3. Catalog
 
 ### `categories`
-`id`, `name`, `image_url`, `display_order`, `is_active`.
+`id`, `name`, `image_url`, `display_order`, `is_active`. The app shows active categories ordered by `display_order`, then name and ID for deterministic ties. Admin category reorder uses the permission-checked, atomic `reorder_categories(uuid[])` RPC (**migration 047**).
 
 ### `products`
 | Column | Type | Notes |

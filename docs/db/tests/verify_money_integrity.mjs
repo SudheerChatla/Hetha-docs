@@ -238,7 +238,8 @@ for (const f of ['007_money_integrity.sql', '008_payment_intents.sql', '009_priv
                  '041_dashboard_stats.sql',
                  '042_dashboard_overview.sql',
                  '043_india_dates.sql',
-                 '044_forecast_today.sql']) {
+                 '044_forecast_today.sql',
+                 '047_reorder_categories.sql']) {
   try {
     await db.exec(read(`${ROOT}/migrations/${f}`));
     console.log(`\napplied ${f}`);
@@ -1191,6 +1192,24 @@ await db.exec(`UPDATE public.users SET wallet_balance = 5000 WHERE id = '${CUSTO
 await db.query(
   `INSERT INTO public.admin_role_permissions (role_id, permission) VALUES ($1, 'products:edit')`, [roleId]);
 const ADMIN_CLAIMS = { sub: ADMIN, role: 'authenticated' };
+
+// Category ordering is a single permission-checked transaction. Cover a
+// complete move, bad lists and a caller without categories:edit.
+await db.query(`INSERT INTO public.admin_role_permissions (role_id, permission) VALUES ($1, 'categories:edit')`, [roleId]);
+await db.query(`INSERT INTO public.categories (name, display_order) VALUES ('Order test A', 0), ('Order test B', 0), ('Order test C', 0)`);
+const categoryIds = (await db.query(`SELECT id FROM public.categories ORDER BY display_order, name, id`)).rows.map((row) => row.id);
+await expectError('customer cannot reorder categories',
+  () => asQuery(CUST_CLAIMS, `SELECT public.reorder_categories($1::uuid[])`, [categoryIds]), 'Not authorized');
+await expectError('category reorder rejects duplicate IDs',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.reorder_categories($1::uuid[])`, [[categoryIds[0], categoryIds[0], categoryIds[2]]]), 'unique');
+await expectError('category reorder rejects stale incomplete list',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.reorder_categories($1::uuid[])`, [categoryIds.slice(1)]), 'changed');
+const desiredCategoryOrder = [...categoryIds].reverse();
+await expectOk('admin with categories:edit can reorder all categories atomically',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.reorder_categories($1::uuid[])`, [desiredCategoryOrder]));
+const savedCategoryOrder = (await db.query(`SELECT id FROM public.categories ORDER BY display_order, name, id`)).rows.map((row) => row.id);
+if (JSON.stringify(savedCategoryOrder) === JSON.stringify(desiredCategoryOrder)) ok('category order persisted exactly as requested');
+else bad('category order persistence', JSON.stringify({ desiredCategoryOrder, savedCategoryOrder }));
 
 const prodGrants = (await db.query(`
   SELECT
