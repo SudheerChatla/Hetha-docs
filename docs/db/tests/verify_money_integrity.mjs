@@ -239,7 +239,8 @@ for (const f of ['007_money_integrity.sql', '008_payment_intents.sql', '009_priv
                  '042_dashboard_overview.sql',
                  '043_india_dates.sql',
                  '044_forecast_today.sql',
-                 '047_reorder_categories.sql']) {
+                 '047_reorder_categories.sql',
+                 '048_reorder_banners.sql']) {
   try {
     await db.exec(read(`${ROOT}/migrations/${f}`));
     console.log(`\napplied ${f}`);
@@ -1210,6 +1211,24 @@ await expectOk('admin with categories:edit can reorder all categories atomically
 const savedCategoryOrder = (await db.query(`SELECT id FROM public.categories ORDER BY display_order, name, id`)).rows.map((row) => row.id);
 if (JSON.stringify(savedCategoryOrder) === JSON.stringify(desiredCategoryOrder)) ok('category order persisted exactly as requested');
 else bad('category order persistence', JSON.stringify({ desiredCategoryOrder, savedCategoryOrder }));
+
+// Banner ordering is a single permission-checked transaction. Cover a full
+// reorder, malformed lists, stale lists and callers without banners:edit.
+await db.query(`INSERT INTO public.admin_role_permissions (role_id, permission) VALUES ($1, 'banners:edit')`, [roleId]);
+await db.query(`INSERT INTO public.banners (image_url, display_order) VALUES ('https://test.invalid/banner-a', 0), ('https://test.invalid/banner-b', 0), ('https://test.invalid/banner-c', 0)`);
+const bannerIds = (await db.query(`SELECT id FROM public.banners ORDER BY display_order, created_at, id`)).rows.map((row) => row.id);
+await expectError('customer cannot reorder banners',
+  () => asQuery(CUST_CLAIMS, `SELECT public.reorder_banners($1::uuid[])`, [bannerIds]), 'Not authorized');
+await expectError('banner reorder rejects duplicate IDs',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.reorder_banners($1::uuid[])`, [[bannerIds[0], bannerIds[0], bannerIds[2]]]), 'unique');
+await expectError('banner reorder rejects stale incomplete list',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.reorder_banners($1::uuid[])`, [bannerIds.slice(1)]), 'changed');
+const desiredBannerOrder = [...bannerIds].reverse();
+await expectOk('admin with banners:edit can reorder all banners atomically',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.reorder_banners($1::uuid[])`, [desiredBannerOrder]));
+const savedBannerOrder = (await db.query(`SELECT id FROM public.banners ORDER BY display_order, created_at, id`)).rows.map((row) => row.id);
+if (JSON.stringify(savedBannerOrder) === JSON.stringify(desiredBannerOrder)) ok('banner order persisted exactly as requested');
+else bad('banner order persistence', JSON.stringify({ desiredBannerOrder, savedBannerOrder }));
 
 const prodGrants = (await db.query(`
   SELECT

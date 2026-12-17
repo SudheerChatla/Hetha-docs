@@ -443,12 +443,12 @@ bucket), URLs persisted here.
 | `id` | uuid PK | |
 | `image_url` | text NOT NULL | Public URL from Supabase Storage |
 | `link_url` | text | Optional: deep link or external URL on tap |
-| `display_order` | integer NOT NULL | Sorting order in the carousel |
+| `display_order` | integer NOT NULL | Sorting order in the carousel. Admin reordering uses the permission-checked, atomic `reorder_banners(uuid[])` RPC (migration 048). |
 | `is_active` | boolean NOT NULL | Toggle visibility without deleting |
 | `created_at` | timestamptz | |
 
 RLS: public `SELECT` for active banners (anon + authenticated can read).
-Write gated by `has_permission('banners:edit')` or `is_super_admin()`.
+Write gated by `has_permission('banners:edit')` or `is_super_admin()`. The app and admin sort by `display_order`, then `created_at` and ID for deterministic ties.
 Added in migration 017.
 
 ---
