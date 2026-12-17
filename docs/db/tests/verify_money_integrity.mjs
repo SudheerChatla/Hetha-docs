@@ -240,7 +240,8 @@ for (const f of ['007_money_integrity.sql', '008_payment_intents.sql', '009_priv
                  '043_india_dates.sql',
                  '044_forecast_today.sql',
                  '047_reorder_categories.sql',
-                 '048_reorder_banners.sql']) {
+                 '048_reorder_banners.sql',
+                 '049_save_delivery_area_and_pincodes.sql']) {
   try {
     await db.exec(read(`${ROOT}/migrations/${f}`));
     console.log(`\napplied ${f}`);
@@ -1229,6 +1230,53 @@ await expectOk('admin with banners:edit can reorder all banners atomically',
 const savedBannerOrder = (await db.query(`SELECT id FROM public.banners ORDER BY display_order, created_at, id`)).rows.map((row) => row.id);
 if (JSON.stringify(savedBannerOrder) === JSON.stringify(desiredBannerOrder)) ok('banner order persisted exactly as requested');
 else bad('banner order persistence', JSON.stringify({ desiredBannerOrder, savedBannerOrder }));
+
+// Saving delivery-area settings and pincodes uses one permission-checked,
+// atomic RPC. Verify authorization, stale drafts, global pincode uniqueness,
+// and preservation of existing pincode metadata.
+await db.query(`INSERT INTO public.admin_role_permissions (role_id, permission) VALUES ($1, 'pincodes:edit')`, [roleId]);
+const areaSaveId = '00000000-0000-0000-0000-000000000049';
+const otherAreaId = '00000000-0000-0000-0000-000000000050';
+await db.query(`INSERT INTO public.delivery_areas (id, display_name, is_active, delivary_frequency, reference_date) VALUES ($1, 'Save-area test', true, 1, NULL), ($2, 'Other pincode area', true, 1, NULL)`, [areaSaveId, otherAreaId]);
+await db.query(`INSERT INTO public.pincodes (area_id, pincode, cod_eligible) VALUES ($1, '900001', true), ($1, '900002', false), ($2, '900003', false)`, [areaSaveId, otherAreaId]);
+const areaSavePayload = JSON.stringify({
+  display_name: 'Saved area test',
+  support_email: 'ops@example.test',
+  support_phone: null,
+  support_hours: null,
+  order_cutoff_time: '16:30',
+  cancellation_cutoff_time: null,
+  delivary_frequency: 2,
+  reference_date: '2026-12-18',
+  is_active: true,
+});
+await expectError('customer cannot save delivery-area settings and pincodes',
+  () => asQuery(CUST_CLAIMS, `SELECT public.save_delivery_area_with_pincodes($1::uuid, $2::jsonb, $3::text[], $4::text[])`,
+    [areaSaveId, areaSavePayload, ['900001', '900004'], ['900001', '900002']]), 'Not authorized');
+await expectError('delivery-area save rejects a stale pincode draft',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.save_delivery_area_with_pincodes($1::uuid, $2::jsonb, $3::text[], $4::text[])`,
+    [areaSaveId, areaSavePayload, ['900001', '900004'], ['900001']]), 'changed elsewhere');
+await expectError('delivery-area save rejects duplicate pincode drafts',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.save_delivery_area_with_pincodes($1::uuid, $2::jsonb, $3::text[], $4::text[])`,
+    [areaSaveId, areaSavePayload, ['900001', '900001'], ['900001', '900002']]), 'unique');
+await expectError('delivery-area save rejects pincodes assigned to another area',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.save_delivery_area_with_pincodes($1::uuid, $2::jsonb, $3::text[], $4::text[])`,
+    [areaSaveId, areaSavePayload, ['900001', '900003'], ['900001', '900002']]), 'already assigned');
+await expectOk('admin atomically saves delivery-area settings and pincode list',
+  () => asQuery(ADMIN_CLAIMS, `SELECT public.save_delivery_area_with_pincodes($1::uuid, $2::jsonb, $3::text[], $4::text[])`,
+    [areaSaveId, areaSavePayload, ['900001', '900004'], ['900001', '900002']]));
+const savedAreaSettings = (await db.query(`SELECT display_name, support_email, order_cutoff_time::text, delivary_frequency, reference_date::text FROM public.delivery_areas WHERE id = $1`, [areaSaveId])).rows[0];
+const savedAreaPincodes = (await db.query(`SELECT pincode, cod_eligible FROM public.pincodes WHERE area_id = $1 ORDER BY pincode`, [areaSaveId])).rows;
+if (savedAreaSettings.display_name === 'Saved area test' && savedAreaSettings.support_email === 'ops@example.test' && savedAreaSettings.order_cutoff_time === '16:30:00' && Number(savedAreaSettings.delivary_frequency) === 2 && savedAreaSettings.reference_date === '2026-12-18') {
+  ok('delivery-area settings were updated in the pincode transaction');
+} else {
+  bad('delivery-area settings saved with pincodes', JSON.stringify(savedAreaSettings));
+}
+if (JSON.stringify(savedAreaPincodes) === JSON.stringify([{ pincode: '900001', cod_eligible: true }, { pincode: '900004', cod_eligible: false }])) {
+  ok('pincode draft applied, removed codes deleted, and kept pincode metadata preserved');
+} else {
+  bad('pincode draft saved exactly', JSON.stringify(savedAreaPincodes));
+}
 
 const prodGrants = (await db.query(`
   SELECT
